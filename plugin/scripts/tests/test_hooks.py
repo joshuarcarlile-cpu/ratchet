@@ -24,7 +24,6 @@ sys.path.insert(0, SCRIPTS_DIR)
 
 import check_file_size  # noqa: E402
 import hook_io  # noqa: E402
-import log_tool_call  # noqa: E402
 
 
 def run_hook(script_name, event=None, env=None, cwd=None, raw=None):
@@ -77,8 +76,8 @@ class TestEventParsing(unittest.TestCase):
         """The exact shape that produced `{"cmd":"cd \\\\"}` in the real log.
 
         The old extractor stopped at the first escaped quote, truncating the
-        command mid-escape. The truncated line was still valid JSON, so
-        find-patterns counted it as a real command.
+        command mid-escape. The truncated line was still valid JSON, so its
+        reader counted it as a real command.
         """
         command = 'cd "C:/Program Files/x" && ls'
         raw = json.dumps({"tool_input": {"command": command}})
@@ -151,93 +150,53 @@ class TestLogToolCall(unittest.TestCase):
         self._data = tempfile.TemporaryDirectory()
         self.env = {"CLAUDE_PROJECT_DIR": self._project.name,
                     "CLAUDE_PLUGIN_DATA": self._data.name}
-        self.log = os.path.join(self._data.name, "tool-log.jsonl")
 
     def tearDown(self):
         self._project.cleanup()
         self._data.cleanup()
 
-    def entries(self):
-        return hook_io.read_jsonl(self.log)
+    def kinds(self):
+        """Every record kind the hook appended, across the project event logs."""
+        folder = os.path.join(self._data.name, "projects")
+        if not os.path.isdir(folder):
+            return []
+        return [record["kind"]
+                for name in sorted(os.listdir(folder))
+                for record, ok in hook_io.read_jsonl(os.path.join(folder, name))
+                if ok]
 
-    def test_quoted_command_round_trips_through_the_log(self):
-        """End to end: the log must read back byte-identical to what went in."""
-        command = 'cd "C:/Program Files/x" && echo "done"'
-        run_hook("log_tool_call.py", {"tool_input": {"command": command}},
-                 env=self.env)
-        self.assertTrue(os.path.isfile(self.log), "hook wrote no log")
-        entries = self.entries()
-        self.assertEqual(len(entries), 1)
-        record, ok = entries[0]
-        self.assertTrue(ok, f"log line did not parse: {record!r}")
-        self.assertEqual(record["cmd"], command)
-        self.assertEqual(record["project"], self._project.name)
-
-    def test_log_is_written_under_plugin_data_only(self):
+    def test_shell_call_is_recorded_under_plugin_data_only(self):
         """Neither the shell's cwd nor the project gets a stray .claude tree."""
         with tempfile.TemporaryDirectory() as elsewhere:
             run_hook("log_tool_call.py", {"tool_input": {"command": "ls"}},
                      env=self.env, cwd=elsewhere)
-            self.assertTrue(os.path.isfile(self.log))
+            self.assertEqual(self.kinds(), ["shell"])
             self.assertEqual(os.listdir(elsewhere), [])
         self.assertEqual(os.listdir(self._project.name), [])
 
-    def test_long_command_is_truncated(self):
-        run_hook("log_tool_call.py", {"tool_input": {"command": "x" * 500}},
-                 env=self.env)
-        record, _ = self.entries()[0]
-        self.assertEqual(len(record["cmd"]), 120)
-
-    def test_no_command_writes_no_log_entry(self):
+    def test_no_command_records_nothing(self):
         run_hook("log_tool_call.py", {"tool_input": {"file_path": "a.txt"}},
                  env=self.env)
-        self.assertFalse(os.path.exists(self.log))
+        self.assertEqual(os.listdir(self._data.name), [])
 
     def test_hook_exits_zero_on_garbage_input(self):
         proc = run_hook("log_tool_call.py", raw="not json at all")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_powershell_command_is_logged(self):
+    def test_powershell_command_is_recorded(self):
         """The PowerShell tool sends the same `command` field as Bash."""
         run_hook("log_tool_call.py",
                  {"tool_name": "PowerShell",
                   "tool_input": {"command": "Get-ChildItem -LiteralPath $p"}},
                  env=self.env)
-        record, ok = self.entries()[0]
-        self.assertTrue(ok)
-        self.assertEqual(record["cmd"], "Get-ChildItem -LiteralPath $p")
+        self.assertEqual(self.kinds(), ["shell"])
 
-    def test_failed_command_is_logged_too(self):
+    def test_failed_command_is_recorded_too(self):
         run_hook("log_tool_call.py",
                  {"hook_event_name": "PostToolUseFailure",
                   "tool_input": {"command": "false"}, "error": "Exit code 1"},
                  env=self.env)
-        record, _ = self.entries()[0]
-        self.assertEqual(record["cmd"], "false")
-
-    def _fill(self, lines):
-        record = json.dumps({"ts": 1, "cmd": "x" * 120, "project": "p"}) + "\n"
-        with open(self.log, "w", encoding="utf-8") as handle:
-            handle.write(record * lines)
-        return len(record)
-
-    def test_log_is_trimmed_to_the_newest_lines_once_too_big(self):
-        """Every project shares the log and find-patterns reads only the recent
-        window, so past its size cap it keeps just the newest lines."""
-        line = len(json.dumps({"ts": 1, "cmd": "x" * 120, "project": "p"})) + 1
-        self._fill(log_tool_call.MAX_LOG_BYTES // line + 10)
-        run_hook("log_tool_call.py", {"tool_input": {"command": "newest"}},
-                 env=self.env)
-        entries = self.entries()
-        self.assertEqual(len(entries), log_tool_call.KEEP_LINES)
-        self.assertTrue(all(ok for _, ok in entries))
-        self.assertEqual(entries[-1][0]["cmd"], "newest")
-
-    def test_log_under_the_cap_is_left_alone(self):
-        self._fill(3)
-        run_hook("log_tool_call.py", {"tool_input": {"command": "newest"}},
-                 env=self.env)
-        self.assertEqual(len(self.entries()), 4)
+        self.assertEqual(self.kinds(), ["shell"])
 
     def test_without_plugin_data_nothing_is_written(self):
         run_hook("log_tool_call.py", {"tool_input": {"command": "ls"}},

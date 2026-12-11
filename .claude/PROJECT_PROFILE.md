@@ -15,7 +15,7 @@
 - Scripts live in: `plugin/scripts/` (hook logic)
 
 ## Gotchas
-<!-- appended to by the log-fix skill -->
+<!-- one line per trap worth remembering -->
 - Hooks execute from the installed plugin cache, never from this repo. Test
   the working copy with `claude --plugin-dir`; see CLAUDE.md.
 - Keep the Test command shell-portable: the gate counts it when it runs as

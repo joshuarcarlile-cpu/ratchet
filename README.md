@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-142%20passed-brightgreen.svg)](plugin/scripts/tests)
+[![Tests](https://img.shields.io/badge/tests-138%20passed-brightgreen.svg)](plugin/scripts/tests)
 
 Workflow discipline for **Claude Code**, as mechanism rather than advice.
 
@@ -53,13 +53,12 @@ enforced, and is honest about the parts that cannot.
   it was moved to the background.)
 - **File-size warning** (`PostToolUse`) — flags files over a line budget
   (default 400, `RATCHET_FILE_SIZE_THRESHOLD` to change it).
-- **Tool-call logging** (`PostToolUse`, async) — records Bash and PowerShell
-  command shapes for `find-patterns` to mine.
 
 State lives under the plugin's data directory, `~/.claude/plugins/data/<id>/`,
 one event log per project. Nothing is written into your project, so
 `git clone <url> .` into a fresh folder works. Folders named
-`.claude/framework/` left by ratchet 0.2 are no longer used and can be deleted.
+`.claude/framework/` left by ratchet 0.2, and the `tool-log.jsonl` left by
+0.3, are no longer used and can be deleted.
 
 **Guidance for the model** — skills it applies when they're relevant:
 
@@ -70,11 +69,9 @@ one event log per project. Nothing is written into your project, so
 - **`plan-first`** — explore → plan → review → implement → verify for non-trivial
   changes, with the verification step named before any code is written.
 - **`minimalism`** — a YAGNI ladder applied before writing new code.
-- **`log-fix`** + **`regression-writer` subagent** — after a fix is verified,
-  writes a regression test in the project's own framework and appends a one-line
-  gotcha to the profile.
-- **`find-patterns`** — flags command sequences repeated often enough to be worth
-  turning into a script.
+
+0.4 retired `find-patterns`, `log-fix` and the `regression-writer` subagent:
+none of them was invoked in 78 sessions over two months of use.
 
 ## Install
 

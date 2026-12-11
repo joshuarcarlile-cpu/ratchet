@@ -112,12 +112,6 @@ def event_log_path(event=None):
     return os.path.join(base, "projects", _project_key(project_dir(event)) + ".jsonl")
 
 
-def tool_log_path():
-    """The command log find-patterns reads, shared by every project."""
-    base = data_dir()
-    return os.path.join(base, "tool-log.jsonl") if base else None
-
-
 def append_jsonl(path, record):
     """Append one record as a JSON line. Encoding is the json module's problem."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
