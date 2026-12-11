@@ -4,10 +4,12 @@
 This is what lets a stateless hook answer "did this work get checked?". Every
 hook appends events to one log per project, under ${CLAUDE_PLUGIN_DATA}:
 
-    edit   a code file Claude wrote with Write, Edit or NotebookEdit
-    shell  the time window of one of Claude's Bash or PowerShell calls
-    check  a check command that ran, and its exit code
-    block  the Stop hook refused to end a turn
+    edit     a code file Claude wrote with Write, Edit or NotebookEdit
+    shell    the time window of one of Claude's Bash or PowerShell calls
+    check    a check command that ran, and its exit code
+    pending  a check still running in the background, by task id
+    settled  a background check that ended with no exit code
+    block    the Stop hook refused to end a turn
 
 At Stop, a code file counts as changed if Claude edited it this session, or if
 its mtime falls inside one of this session's shell windows: an edit made with
@@ -68,6 +70,12 @@ _GIT_TREE = re.compile(
     r"cherry-pick|revert|am|worktree|submodule)\b"
     r"|\bgh\s+repo\s+clone\b"
 )
+
+# Claude Code's notice that a background task ended, as queued into the
+# transcript: `completed (exit code 0)`, `failed with exit code 1`, or a
+# summary with no exit code when the task was stopped.
+_NOTICE = re.compile(r"<task-id>([^<]+)</task-id>.*?<summary>([^<]*)</summary>", re.S)
+_EXIT_CODE = re.compile(r"exit code (-?\d+)")
 
 # Directories that never hold the user's code but can hold thousands of files.
 PRUNE_DIRS = {
@@ -139,22 +147,38 @@ def record_edit(path, event=None, now=None):
     return _append("edit", event, now, path=os.path.relpath(path, project))
 
 
+def _start(event, end):
+    """When a shell call began: its end less `duration_ms`, or as far back as a
+    foreground call can run when the hook input has no duration."""
+    try:
+        duration = float((event or {}).get("duration_ms")) / 1000.0
+    except (TypeError, ValueError):
+        duration = MAX_SHELL_SECONDS
+    return end - max(duration, 0.0)
+
+
 def record_shell(command, event=None, now=None):
     """Claude ran a shell command. Files written during it are Claude's work,
     unless the command was git rewriting the working tree."""
     if not command or _GIT_TREE.search(command):
         return False
     end = now if now is not None else time.time()
-    try:
-        duration = float((event or {}).get("duration_ms")) / 1000.0
-    except (TypeError, ValueError):
-        duration = MAX_SHELL_SECONDS
-    return _append("shell", event, end, start=end - max(duration, 0.0))
+    return _append("shell", event, end, start=_start(event, end))
 
 
 def record_check(command, exit_code, event=None, now=None):
     """A check ran. Only a zero exit clears the gate."""
     return _append("check", event, now, command=command, exit=exit_code)
+
+
+def record_pending(command, task, event=None, now=None):
+    """A check went on running in the background, so its exit code comes later.
+
+    Dated from when it started: it judged the code as it was then, so anything
+    changed while it ran is still unverified.
+    """
+    end = now if now is not None else time.time()
+    return _append("pending", event, _start(event, end), command=command, task=task)
 
 
 def _session_events(event, now=None):
@@ -243,11 +267,87 @@ def _shell_writes(project, windows, since):
     return found
 
 
+def _finished(transcript, tasks):
+    """{task id: exit code, or None if it ended without one}, for those of
+    `tasks` that Claude Code has reported finished in the session transcript.
+
+    Only the harness's own queue records are read. The same text inside a tool
+    result is something Claude printed, and could say anything.
+    """
+    found = {}
+    if not transcript or not tasks:
+        return found
+    try:
+        with open(transcript, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if "<task-notification>" not in line or "queue-operation" not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "queue-operation":
+                    continue
+                content = record.get("content")
+                if record.get("operation") != "enqueue" or not isinstance(content, str):
+                    continue
+                for task, summary in _NOTICE.findall(content):
+                    if task in tasks:
+                        code = _EXIT_CODE.search(summary)
+                        found[task] = int(code.group(1)) if code else None
+    except OSError:
+        pass
+    return found
+
+
+def _settle(event, events):
+    """Record the outcome of background checks that have since finished.
+
+    Returns (pending checks still unreported, whether anything was recorded).
+    A task that ended without an exit code, such as one stopped with its
+    session, is settled with no check: it verified nothing.
+    """
+    done = {e.get("task") for e in events
+            if e.get("kind") in ("check", "settled") and e.get("task")}
+    waiting = [e for e in events if e.get("kind") == "pending" and e.get("task") not in done]
+    if not waiting:
+        return [], False
+    outcomes = _finished((event or {}).get("transcript_path"),
+                         {e.get("task") for e in waiting})
+    for pending in waiting:
+        task = pending.get("task")
+        if task not in outcomes:
+            continue
+        if outcomes[task] is None:
+            _append("settled", event, _ts(pending), task=task)
+        else:
+            _append("check", event, _ts(pending), command=pending.get("command"),
+                    exit=outcomes[task], task=task)
+    return [e for e in waiting if e.get("task") not in outcomes], bool(outcomes)
+
+
+def _running(event):
+    """Ids of the background tasks still running, or None when the Stop input
+    does not say (Claude Code builds without `background_tasks`)."""
+    tasks = (event or {}).get("background_tasks")
+    if not isinstance(tasks, list):
+        return None
+    return {t.get("id") for t in tasks if isinstance(t, dict) and t.get("status") == "running"}
+
+
 def unverified(event=None, now=None):
-    """(blocked, reason): did Claude change code with no newer passing check?"""
+    """(blocked, reason): did Claude change code with no newer passing check?
+
+    Not blocked, with a note in place of a reason, while a check started after
+    the newest change is still running in the background: its completion wakes
+    the session, and that turn's Stop judges the result.
+    """
     events = _session_events(event, now)
     if not events:
         return False, None
+    waiting, recorded = _settle(event, events)
+    if recorded:
+        events = _session_events(event, now)
 
     checks = [e for e in events if e.get("kind") == "check"]
     latest = checks[-1] if checks else None
@@ -268,7 +368,14 @@ def unverified(event=None, now=None):
     if not changes:
         return False, None
 
-    _, changed_file = max(changes)
+    newest, changed_file = max(changes)
+    running = _running(event)
+    for pending in waiting:
+        if _ts(pending) >= newest and (running is None or pending.get("task") in running):
+            return False, (
+                f"ratchet: `{pending.get('command')}` is still running in the "
+                "background; the gate will judge its result when it finishes."
+            )
     if latest is None:
         return True, f"{changed_file} changed this session, and no check has passed."
     if latest.get("exit") != 0:

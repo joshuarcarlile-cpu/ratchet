@@ -69,10 +69,16 @@ def main():
             "project": project,
         })
         trim(log)
-        session_state.record_shell(command, event)
-        outcome = checks.result(event, project)
-        if outcome:
-            session_state.record_check(outcome[0], outcome[1], event)
+        pending = checks.background(event, project)
+        if pending:
+            # No shell window: the check ends the call, so the only writes
+            # left to attribute are its own build output.
+            session_state.record_pending(pending[0], pending[1], event)
+        else:
+            session_state.record_shell(command, event)
+            outcome = checks.result(event, project)
+            if outcome:
+                session_state.record_check(outcome[0], outcome[1], event)
     except OSError:
         # A hook that cannot write its log has nothing useful to say about it.
         # Failing loudly here would interrupt the user's actual work.

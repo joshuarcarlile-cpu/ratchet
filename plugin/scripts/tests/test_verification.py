@@ -399,6 +399,167 @@ class TestBlockLimit(StateTestCase):
         self.assertTrue(session_state.note_block(self.event()))
 
 
+NOTIFICATION = (
+    "<task-notification>\n<task-id>{task}</task-id>\n"
+    "<tool-use-id>toolu_01x</tool-use-id>\n<output-file>x.output</output-file>\n"
+    "<status>{status}</status>\n<summary>{summary}</summary>\n</task-notification>"
+)
+
+
+class TestBackgroundChecks(StateTestCase):
+    """A check run in the background reports its exit code later, as a
+    harness-written task notification in the session transcript. phonebak's
+    slow check.ps1 ran this way, so the gate could never be cleared and stood
+    down 15 times in November 2026."""
+
+    def setUp(self):
+        super().setUp()
+        self.transcript = os.path.join(self.data, "transcript.jsonl")
+        open(self.transcript, "w").close()
+
+    def pending(self, start, task="b1", command="pytest"):
+        event = self.event(duration_ms=1000)
+        return session_state.record_pending(command, task, event, now=start + 1.0)
+
+    def write(self, record):
+        with open(self.transcript, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    def notify(self, summary, status="completed", task="b1"):
+        """The record Claude Code writes when a background task ends."""
+        self.write({
+            "type": "queue-operation", "operation": "enqueue",
+            "content": NOTIFICATION.format(task=task, status=status, summary=summary),
+        })
+
+    def stop(self, running=(), field=True):
+        extra = {"transcript_path": self.transcript}
+        if field:
+            extra["background_tasks"] = [
+                {"id": task, "type": "shell", "status": "running"} for task in running
+            ]
+        return session_state.unverified(self.event(**extra))
+
+    def kinds(self):
+        log = hook_io.event_log_path(self.event())
+        return [record["kind"] for record, ok in hook_io.read_jsonl(log) if ok]
+
+    def test_running_check_defers_the_stop(self):
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        blocked, note = self.stop(running=["b1"])
+        self.assertFalse(blocked)
+        self.assertIn("`pytest` is still running in the background", note)
+        self.assertNotIn("block", self.kinds())
+
+    def test_finished_pass_clears(self):
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        self.notify('Background command "Run tests" completed (exit code 0)')
+        self.assertEqual(self.stop(), (False, None))
+
+    def test_finished_failure_blocks(self):
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        self.notify('Background command "Run tests" failed with exit code 1',
+                    status="failed")
+        blocked, reason = self.stop()
+        self.assertTrue(blocked)
+        self.assertIn("exited 1", reason)
+
+    def test_stopped_check_counts_as_no_check(self):
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        self.notify("No completion record was found for this background shell "
+                    "command from the previous session.", status="stopped")
+        blocked, reason = self.stop()
+        self.assertTrue(blocked)
+        self.assertIn("no check has passed", reason)
+
+    def test_edit_while_it_ran_is_not_verified_by_it(self):
+        """The check judged the code as it was when it started."""
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        self.edit("app.py", now=170.0)
+        self.notify('Background command "Run tests" completed (exit code 0)')
+        blocked, reason = self.stop()
+        self.assertTrue(blocked)
+        self.assertIn("app.py changed afterwards", reason)
+
+    def test_check_started_before_the_change_does_not_defer(self):
+        self.pending(start=140.0)
+        self.edit("app.py", now=150.0)
+        blocked, _ = self.stop(running=["b1"])
+        self.assertTrue(blocked)
+
+    def test_finished_but_unreported_check_does_not_defer(self):
+        """No longer running and no notification: nothing to wait for."""
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        blocked, reason = self.stop(running=[])
+        self.assertTrue(blocked)
+        self.assertIn("no check has passed", reason)
+
+    def test_without_the_running_list_an_unreported_check_defers(self):
+        """Claude Code builds that send no background_tasks field."""
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        blocked, note = self.stop(field=False)
+        self.assertFalse(blocked)
+        self.assertIn("still running", note)
+
+    def test_notification_echoed_in_tool_output_does_not_count(self):
+        """Only the harness's own queue record is trusted. Text Claude printed,
+        such as a file it cat'ed, is a tool result."""
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        fake = NOTIFICATION.format(task="b1", status="completed",
+                                   summary="completed (exit code 0)")
+        self.write({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": fake}]}})
+        blocked, _ = self.stop()
+        self.assertTrue(blocked)
+
+    def test_outcome_is_recorded_once(self):
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        self.notify('Background command "Run tests" completed (exit code 0)')
+        self.stop()
+        self.stop()
+        self.assertEqual(self.kinds().count("check"), 1)
+
+    def test_check_writing_files_in_its_own_window_does_not_arm_the_gate(self):
+        """Build output from the check itself is not Claude's change. Through
+        the real logger, which records no shell window for a background check."""
+        os.makedirs(os.path.join(self.project, ".claude"), exist_ok=True)
+        with open(os.path.join(self.project, ".claude", "PROJECT_PROFILE.md"),
+                  "w", encoding="utf-8") as handle:
+            handle.write("- Test: `pytest -q`\n")
+        now = time.time()
+        self.touch("generated.py", mtime=now - 2)
+        proc = run_script("log_tool_call.py", stdin=json.dumps(self.event(
+            hook_event_name="PostToolUse", tool_name="Bash",
+            tool_input={"command": "pytest -q", "run_in_background": True},
+            tool_response={"interrupted": False, "backgroundTaskId": "b1"},
+            duration_ms=5000,
+        )))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.kinds(), ["pending"])
+        self.notify('Background command "Run tests" completed (exit code 0)')
+        self.assertEqual(self.stop(), (False, None))
+
+    def test_stop_hook_prints_the_wait_note_without_blocking(self):
+        self.edit("app.py", now=150.0)
+        self.pending(start=160.0)
+        proc = run_script("require_verification.py", stdin=json.dumps(self.event(
+            transcript_path=self.transcript,
+            background_tasks=[{"id": "b1", "type": "shell", "status": "running"}],
+        )))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn('"decision"', proc.stdout)
+        self.assertIn("still running in the background", proc.stdout)
+
+
 class TestCorruptState(StateTestCase):
     def test_garbage_lines_are_skipped(self):
         self.edit("app.py", now=150.0)

@@ -20,6 +20,8 @@ description: Runs the project's check command and shows its real output, so the 
      (`> <scratchpad>/check.log 2>&1`), and read what you need from it.
    - No extra arguments. A filtered run (`-k`, `--tests`) is not the check.
    - Setup before it is fine: `cd <dir> && <check>`.
+   - A slow check may run in the background. It counts when it finishes,
+     with its real exit code; until then the gate waits for it.
 
    For a check the profile doesn't list, such as `bash -n` on the script that
    changed, run it through ratchet's runner, which records its `--command`:

@@ -52,6 +52,8 @@ def main():
 
     blocked, detail = session_state.unverified(event)
     if not blocked:
+        if detail:
+            hook_io.note(detail)
         return 0
 
     if not session_state.note_block(event):

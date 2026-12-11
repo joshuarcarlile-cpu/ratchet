@@ -13,6 +13,11 @@ after the check can replace it. `check | tail`, `check; echo done` and
 `check || true` all succeed whatever the check did, so they record nothing.
 `check && next` succeeding does mean the check passed, but its failure could be
 `next`'s, so it records a pass and never a failure.
+
+A check still running in the background has no exit code yet. That includes a
+foreground call moved to the background when it ran past its timeout, whose
+PostToolUse looks like a success: ratchet 0.3 recorded those as passes.
+`background()` recognises them so the Stop hook can wait for the real result.
 """
 
 import os
@@ -164,13 +169,60 @@ def verify_run_target(command):
     return None
 
 
-def result(event, project):
-    """(check command, exit code) if this shell call was a check, else None."""
+def _candidates(command, project):
+    """[(check name, verdict)] for each way `command` could be running a check."""
+    candidates = []
+    check = profiled_check(project)
+    if check:
+        candidates.append((check, attribution(command, check)))
+    runner = verify_run_target(command)
+    if runner:
+        candidates.append(runner)
+    return candidates
+
+
+def _background_task(event):
+    """The task id when the call went on running in the background.
+
+    Set both for `run_in_background` and for a foreground call that ran past
+    its timeout and was moved to the background, whose response otherwise
+    looks like a success.
+    """
+    response = event.get("tool_response")
+    if isinstance(response, dict):
+        return response.get("backgroundTaskId") or None
+    return None
+
+
+def _command(event):
     tool_input = event.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
     command = tool_input.get("command")
-    if not isinstance(command, str) or tool_input.get("run_in_background"):
+    return command if isinstance(command, str) else None
+
+
+def background(event, project):
+    """(check command, task id) for a check still running in the background.
+
+    Only a check that ends the call counts, so everything else the call ran
+    came before it.
+    """
+    command, task = _command(event), _background_task(event)
+    if not command or not task:
+        return None
+    for name, verdict in _candidates(command, project):
+        if verdict == FULL:
+            return name, task
+    return None
+
+
+def result(event, project):
+    """(check command, exit code) if this shell call was a check, else None."""
+    command = _command(event)
+    if not command or _background_task(event):
+        return None
+    if event["tool_input"].get("run_in_background"):
         return None
 
     if event.get("hook_event_name") == "PostToolUseFailure":
@@ -184,14 +236,7 @@ def result(event, project):
             return None
         exit_code = 0
 
-    candidates = []
-    check = profiled_check(project)
-    if check:
-        candidates.append((check, attribution(command, check)))
-    runner = verify_run_target(command)
-    if runner:
-        candidates.append(runner)
-    for name, verdict in candidates:
+    for name, verdict in _candidates(command, project):
         if verdict == FULL or (verdict == PASS_ONLY and exit_code == 0):
             return name, exit_code
     return None

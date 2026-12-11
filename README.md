@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-123%20passed-brightgreen.svg)](plugin/scripts/tests)
+[![Tests](https://img.shields.io/badge/tests-142%20passed-brightgreen.svg)](plugin/scripts/tests)
 
 Workflow discipline for **Claude Code**, as mechanism rather than advice.
 
@@ -45,6 +45,12 @@ enforced, and is honest about the parts that cannot.
   program or your editor produced do not. Neither do prose, dotfiles
   (`.gitignore`, `.env.example`), `*.example`, `*.session`, or extensionless
   files without a shebang (UCI config). TOML, YAML, JSON and HTML do count.
+- **Background checks** — a check run in the background, or moved there when
+  it outlived its timeout, counts only once Claude Code reports it finished,
+  with its real exit code. Until then the gate lets the turn end and judges
+  the result on the turn the completion wakes. Anything edited while it ran
+  stays unverified. (0.3 recorded a timed-out check as a pass at the moment
+  it was moved to the background.)
 - **File-size warning** (`PostToolUse`) — flags files over a line budget
   (default 400, `RATCHET_FILE_SIZE_THRESHOLD` to change it).
 - **Tool-call logging** (`PostToolUse`, async) — records Bash and PowerShell

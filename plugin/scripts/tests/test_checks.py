@@ -19,6 +19,7 @@ SCRIPTS_DIR = os.path.normpath(os.path.join(TEST_DIR, ".."))
 sys.path.insert(0, SCRIPTS_DIR)
 
 import checks  # noqa: E402
+import hook_io  # noqa: E402
 import session_state  # noqa: E402
 
 FULL, PASS_ONLY = checks.FULL, checks.PASS_ONLY
@@ -202,6 +203,18 @@ class TestResult(unittest.TestCase):
         background["tool_input"]["run_in_background"] = True
         self.assertIsNone(self.result(background))
 
+    def test_check_that_timed_out_into_the_background_is_not_a_pass(self):
+        """Regression, phonebak 20 Nov 2026: a foreground check ran past its
+        timeout, Claude Code moved it to the background, and PostToolUse fired
+        with this response. It was recorded as exit 0 while still running,
+        right after two real failures."""
+        event = self.event(self.CHECK)
+        event["tool_response"] = {
+            "stdout": "", "stderr": "", "interrupted": False,
+            "backgroundTaskId": "bg30g7pi7", "timedOutAfterMs": 120000,
+        }
+        self.assertIsNone(self.result(event))
+
     def test_unrelated_command_is_not_a_check(self):
         self.assertIsNone(self.result(self.event("git status")))
 
@@ -213,6 +226,60 @@ class TestResult(unittest.TestCase):
     def test_powershell_tool(self):
         event = self.event(self.CHECK, tool_name="PowerShell")
         self.assertEqual(self.result(event), (self.CHECK, 0))
+
+
+class TestBackground(unittest.TestCase):
+    """A check still running in the background has no exit code yet. It is
+    recognised so the Stop hook can wait for the harness to report one."""
+
+    CHECK = "pytest -q"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.project = self._tmp.name
+        write_profile(self.project, self.CHECK)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def event(self, command, task="b1", explicit=False, timed_out=False):
+        response = {"stdout": "", "stderr": "", "interrupted": False}
+        if task:
+            response["backgroundTaskId"] = task
+        if timed_out:
+            response["timedOutAfterMs"] = 120000
+        tool_input = {"command": command}
+        if explicit:
+            tool_input["run_in_background"] = True
+        return {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": tool_input, "tool_response": response}
+
+    def background(self, event):
+        return checks.background(event, self.project)
+
+    def test_explicit_background_check(self):
+        self.assertEqual(self.background(self.event(self.CHECK, explicit=True)),
+                         (self.CHECK, "b1"))
+
+    def test_check_that_timed_out_into_the_background(self):
+        self.assertEqual(self.background(self.event(self.CHECK, timed_out=True)),
+                         (self.CHECK, "b1"))
+
+    def test_runner_in_the_background(self):
+        command = '"/x/bin/ratchet-hook.sh" verify_run.py --command "bash -n a.sh"'
+        self.assertEqual(self.background(self.event(command, explicit=True)),
+                         ("bash -n a.sh", "b1"))
+
+    def test_only_a_check_that_ends_the_call_counts(self):
+        """The call's own shell writes are not recorded for a background check,
+        which is only sound when nothing runs after the check."""
+        for command in (self.CHECK + " && git push", self.CHECK + " | tail -5",
+                        self.CHECK + "; echo done", "git status"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.background(self.event(command, explicit=True)))
+
+    def test_foreground_check_is_not_background(self):
+        self.assertIsNone(self.background(self.event(self.CHECK, task=None)))
 
 
 class TestLoggerRecordsChecks(unittest.TestCase):
@@ -284,6 +351,22 @@ class TestLoggerRecordsChecks(unittest.TestCase):
         self.edit()
         self.shell(self.CHECK)
         self.shell(self.CHECK, failed=True)
+        self.assertTrue(self.blocked())
+
+    def test_timed_out_check_records_pending_not_a_pass(self):
+        """It started 120 s back, before the edit, so it cannot clear the
+        gate even once it reports."""
+        self.edit()
+        self.hook("log_tool_call.py", {
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {"command": self.CHECK}, "duration_ms": 120000,
+            "tool_response": {"interrupted": False, "backgroundTaskId": "b7",
+                              "timedOutAfterMs": 120000},
+        })
+        log = hook_io.event_log_path({"cwd": self.project})
+        kinds = [record["kind"] for record, ok in hook_io.read_jsonl(log) if ok]
+        self.assertIn("pending", kinds)
+        self.assertNotIn("check", kinds)
         self.assertTrue(self.blocked())
 
 
